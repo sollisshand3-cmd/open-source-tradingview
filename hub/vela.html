@@ -62,17 +62,47 @@ function compareTickers() {
   try { return new Set(JSON.parse(localStorage.getItem("chartHubIndicators") || "[]").filter((x) => x.origin === "compare" && x.on !== false).map((x) => String(x.key).split(":")[1])); }
   catch (_) { return new Set(); }
 }
+// "W", "1W", "1w" (Pine weekly timeframe strings).
+function isWeeklyTf(timeframe) { return /^\s*\d*\s*[wW]\s*$/.test(String(timeframe)); }
+// Daily candles -> weekly candles, weeks starting Monday 00:00 UTC (as TradingView). The +12 h shift puts a forex
+// "Sunday 21:00/22:00 UTC" daily candle (the session that opens the new week) into the next week, while a crypto
+// "Sunday 00:00 UTC" candle stays in the week that it ends.
+function weeklyBars(days) {
+  const out = [];
+  for (const d of days) {
+    const s = new Date(d.time + 12 * 3600000), dow = (s.getUTCDay() + 6) % 7;
+    const wk = Date.UTC(s.getUTCFullYear(), s.getUTCMonth(), s.getUTCDate() - dow);
+    const last = out[out.length - 1];
+    if (last && last.time === wk) {
+      last.high = Math.max(last.high, d.high); last.low = Math.min(last.low, d.low); last.close = d.close;
+      last.volume = (last.volume || 0) + (d.volume || 0);
+    } else out.push({ ...d, time: wk });
+  }
+  return out;
+}
 const provider = {
   async listSymbols() {
     return LabSymbols.map((s) => ({ ticker: s.ticker, description: s.name, type: /crypto|bybit-(perp|spot|futures|inverse|mark|index)/.test(s.group) ? "crypto" : /forex/.test(s.group) ? "forex" : s.group === "arm-stock" ? "stock" : /index|indices/.test(s.group) ? "index" : "commodity" }));
   },
   async getBars(ticker, timeframe, range = {}) {
-    const tf = LabTF.fromAny(timeframe);
+    // Weekly (2026-12-07): no feed serves W1 and LabTF.fromAny("W") fell back to M1, so a Pine
+    // request.security(..., "W", ...) got one-minute candles. Weeks are now built from daily candles (weeklyBars).
+    const weekly = isWeeklyTf(timeframe);
+    const tf = weekly ? "D1" : LabTF.fromAny(timeframe);
+    const step = (weekly ? 7 * 86400 : LabTF.sec[tf] || 60) * 1000;
     // + Compare (2026-11-24): Pine request.security asks for the compared symbol's history plus 30 extra days
     // (about 53,000 one-minute candles), paged over the feed. The line only needs the main chart's span, so a
     // compared symbol gets at most the main chart's candle count + 500.
     const isCmp = compareTickers().has(String(ticker).replace(/^lab:/, ""));
-    const want = isCmp ? Math.min(range.limit || 100000, Math.max(lastBars.length, 1000) + 500) : (range.limit || 1000);
+    let want = isCmp ? Math.min(range.limit || 100000, Math.max(lastBars.length, 1000) + 500) : (range.limit || 1000);
+    // Pine request.security warm-up (2026-12-07): the engine asks for another timeframe / symbol only from about the
+    // chart's first candle, so long lookbacks there were empty for the whole chart (close[121] on "D", EMA 20 on "W":
+    // a 120-day momentum filter never passed on a 15-minute chart). Load SECURITY_WARMUP extra candles before `from`
+    // and keep them, so those series start with real history, as on TradingView. A request with `from` but no limit
+    // stopped after 1000 candles, before reaching `from`: count the candles the range needs instead.
+    const SECURITY_WARMUP = 300;
+    const from = range.from && !isCmp ? range.from - SECURITY_WARMUP * step : range.from;
+    if (from && !isCmp) want = Math.max(want, Math.min(100000, Math.ceil(((range.to || Date.now()) - from) / (weekly ? 86400000 : step)) + 10));
     // Feeds cap one reply (remote MT5 5000, Bybit/Binance 1000). Vela treats a short reply as "no older history exists",
     // so page backwards here until we have what Vela asked for, or the feed runs out (2026-11-13).
     let out = [], to = range.to;
@@ -85,10 +115,11 @@ const provider = {
       const older = out.length ? got.filter((b) => b.time < out[0].time) : got;
       if (!older.length) break;
       out = older.concat(out);
-      if (range.from && out[0].time <= range.from) break;
+      if (from && out[0].time <= from) break;
       to = out[0].time - 1;
     }
-    if (range.from && !isCmp) out = out.filter((b) => b.time >= range.from);
+    if (from && !isCmp) out = out.filter((b) => b.time >= from);
+    if (weekly) return weeklyBars(out);
     if (!range.to && !isCmp) { lastBars = out; setTimeout(applyTheme, 400); }  // the volume indicator mounts with the data: colour it then
     return out;
   },
